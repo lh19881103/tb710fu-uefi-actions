@@ -184,7 +184,7 @@ index 7cee41f..f3e4ea5 100755
 +  EFI_SERIAL_IO_PROTOCOL  *Serial;
 +  UINTN                    Size;
 +
-+  if ((Text == NULL) || EFI_ERROR (gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&Serial)) || (Serial == NULL)) {
++  if ((Text == NULL) || EFI_ERROR (gBS->LocateProtocol (&(EFI_GUID){0xbb25cf6f, 0xf1d4, 0x11d2, { 0x9a, 0x0c, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0xfd }}, NULL, (VOID **)&Serial)) || (Serial == NULL)) {
 +    return;
 +  }
 +  Size = AsciiStrLen (Text);
