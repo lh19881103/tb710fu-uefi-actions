@@ -1,0 +1,340 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 7cee41f..5724bd0 100755
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -15,6 +15,7 @@
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/SimpleFileSystem.h>
++#include <Protocol/SerialIo.h>
+ #include "BootArgs.h"
+ #include "BootVideo.h"
+ #include "PackedRamdisk.h"
+@@ -29,6 +30,9 @@
+ // The largest kernel file read: the default window. A macOS kernel collection is about 137 MiB; the window check
+ // below still bounds the kernel with everything placed after it.
+ #define KERNEL_LIMIT SIZE_256MB
++// Allocate the expanded LZMA kernel below the 5 GiB high window, so the large
++// destination buffer cannot fragment the window head.
++#define LZMA_KERNEL_MAX_ADDRESS  0x8C0000000ULL
+ #define MAX_SEGMENTS 64
+ 
+ typedef struct {
+@@ -58,6 +62,148 @@ typedef struct {
+   UINT64  Used;
+ } LAYOUT;
+ 
++//
++// LZMA_ALONE header: one properties byte, a 4-byte dictionary size and an
++// 8-byte uncompressed size, then the raw stream. Only the property byte and a
++// plausible dictionary are checked here; a Mach-O never starts with 0x5D
++// followed by such a dictionary, so the probe is unambiguous.
++//
++// The decoder comes from MdeModulePkg LzmaCustomDecompressLib, linked as a NULL
++// library by the board DSC. Its two entry points are declared here because the
++// library ships no public header: LzmaDecompressLibInternal.h is internal. The
++// DXE core's EFI_DECOMPRESS_PROTOCOL is NOT LZMA (it uses UefiDecompressLib),
++// so it must not be used for this.
++//
++RETURN_STATUS EFIAPI LzmaUefiDecompressGetInfo (
++  IN  CONST VOID  *Source,
++  IN  UINT32      SourceSize,
++  OUT UINT32      *DestinationSize,
++  OUT UINT32      *ScratchSize
++  );
++
++RETURN_STATUS EFIAPI LzmaUefiDecompress (
++  IN CONST VOID  *Source,
++  IN UINTN       SourceSize,
++  IN OUT VOID    *Destination,
++  IN OUT VOID    *Scratch
++  );
++
++STATIC
++BOOLEAN
++IsLzmaKernel (
++  IN CONST VOID  *Data,
++  IN UINTN       Size
++  )
++{
++  CONST UINT8  *Bytes;
++  UINT32       Dictionary;
++
++  if ((Data == NULL) || (Size < 21)) {
++    return FALSE;
++  }
++
++  Bytes = (CONST UINT8 *)Data;
++  if (Bytes[0] != 0x5D) {
++    return FALSE;
++  }
++
++  CopyMem (&Dictionary, Bytes + 1, sizeof (Dictionary));
++  if ((Dictionary < 0x8000) || (Dictionary > 0x40000000)) {
++    return FALSE;
++  }
++
++  return TRUE;
++}
++
++STATIC
++EFI_STATUS
++ExpandLzmaKernel (
++  IN  VOID   *Source,
++  IN  UINTN  SourceSize,
++  OUT VOID   **Image,
++  OUT UINTN  *ImageSize
++  )
++{
++  RETURN_STATUS  RStatus;
++  EFI_STATUS     Status;
++  UINT32         DestinationSize;
++  UINT32         ScratchSize;
++  EFI_PHYSICAL_ADDRESS DestinationAddress;
++  VOID           *Scratch;
++  VOID           *Destination;
++  CHAR8          Dbg[192];
++
++  *Image     = NULL;
++  *ImageSize = 0;
++
++  RStatus = LzmaUefiDecompressGetInfo (
++              Source,
++              (UINT32)SourceSize,
++              &DestinationSize,
++              &ScratchSize
++              );
++  if (RETURN_ERROR (RStatus)) {
++    return EFI_COMPROMISED_DATA;
++  }
++
++  if ((DestinationSize == 0) || (DestinationSize > KERNEL_LIMIT)) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  //
++  // The macOS 27 kernel expands to about 146 MiB. Allocate the image from
++  // pages below the high DRAM window (0x8C0000000 on TB710FU) so that the
++  // later AllocateSpan() can still allocate the window head. Boot frees this
++  // image with FreePages, unlike the AllocatePool image loaded uncompressed.
++  //
++  Destination = NULL;
++  Scratch = NULL;
++  DestinationAddress = LZMA_KERNEL_MAX_ADDRESS;
++  Status = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData,
++                               EFI_SIZE_TO_PAGES (DestinationSize),
++                               &DestinationAddress);
++  if (EFI_ERROR (Status)) {
++    DestinationAddress = 0;
++    Status = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData,
++                                 EFI_SIZE_TO_PAGES (DestinationSize),
++                                 &DestinationAddress);
++  }
++  if (EFI_ERROR (Status)) {
++    AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: LZMA alloc FAIL size=0x%x pages=0x%lx status=0x%lx\r\n",
++                 DestinationSize, (UINT64)EFI_SIZE_TO_PAGES (DestinationSize), (UINT64)Status);
++    DbgSerial (Dbg);
++    return EFI_OUT_OF_RESOURCES;
++  }
++  Destination = (VOID *)(UINTN)DestinationAddress;
++  AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: LZMA alloc ok size=0x%x pages=0x%lx addr=0x%lx\r\n",
++               DestinationSize, (UINT64)EFI_SIZE_TO_PAGES (DestinationSize), (UINT64)DestinationAddress);
++  DbgSerial (Dbg);
++
++  if (ScratchSize != 0) {
++    Scratch = AllocatePool (ScratchSize);
++    if (Scratch == NULL) {
++      gBS->FreePages (DestinationAddress, EFI_SIZE_TO_PAGES (DestinationSize));
++      return EFI_OUT_OF_RESOURCES;
++    }
++  }
++
++  RStatus = LzmaUefiDecompress (Source, SourceSize, Destination, Scratch);
++  AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: LZMA decompress status=0x%lx out=0x%x\r\n", (UINT64)RStatus, DestinationSize);
++  DbgSerial (Dbg);
++  if (Scratch != NULL) {
++    FreePool (Scratch);
++  }
++  if (RETURN_ERROR (RStatus)) {
++    gBS->FreePages (DestinationAddress, EFI_SIZE_TO_PAGES (DestinationSize));
++    return EFI_COMPROMISED_DATA;
++  }
++
++  *Image     = Destination;
++  *ImageSize = DestinationSize;
++  return EFI_SUCCESS;
++}
++
++
+ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+@@ -68,6 +214,24 @@ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+ 
++STATIC
++VOID
++DbgSerial (
++  IN CONST CHAR8  *Text
++  )
++{
++  EFI_SERIAL_IO_PROTOCOL  *Serial;
++  UINTN                    Size;
++
++  if ((Text == NULL) || EFI_ERROR (gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&Serial)) || (Serial == NULL)) {
++    return;
++  }
++  Size = AsciiStrLen (Text);
++  if (Size != 0) {
++    (VOID)Serial->Write (Serial, &Size, Text);
++  }
++}
++
+ STATIC
+ EFI_STATUS
+ ReadBootVideo (UINT64 Video[6])
+@@ -1015,6 +1179,10 @@ Boot (
+   UINTN                           OutsideOffset;
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
++  VOID                            *Compressed;
++  UINTN                           CompressedSize;
++  BOOLEAN                         ImageIsPages;
++  CHAR8                           Dbg[256];
+   UINT64                          OutsideBytes;
+   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
+   BOOLEAN                         ReleaseOutsidePayload;
+@@ -1051,6 +1219,7 @@ Boot (
+   }
+   Root = NULL;
+   Image = NULL;
++  ImageIsPages = FALSE;
+   Tree = NULL;
+   TrustCaches = NULL;
+   Addon = NULL;
+@@ -1070,9 +1239,40 @@ Boot (
+   Status = Fs->OpenVolume (Fs, &Root);
+   if (EFI_ERROR (Status)) { return Status; }
+   Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
++  AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: read kernel status=0x%lx size=0x%lx\r\n", (UINT64)Status, (UINT64)ImageSize);
++  DbgSerial (Dbg);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  //
++  // A kernel shipped LZMA-compressed keeps the boot image small enough for a
++  // vendor_boot ramdisk: the 137 MiB macOS fileset becomes about 23 MiB. The
++  // compressed form is recognised by its LZMA_ALONE header and expanded here
++  // so ParseKernel and everything after it only ever see a Mach-O. A board
++  // that ships a plain kernel is unaffected: the probe fails and the file is
++  // parsed as before.
++  //
++  if (IsLzmaKernel (Image, ImageSize)) {
++    Compressed     = Image;
++    CompressedSize = ImageSize;
++    Image          = NULL;
++    Status         = ExpandLzmaKernel (Compressed, CompressedSize, &Image, &ImageSize);
++    FreePool (Compressed);
++    Compressed = NULL;
++    if (EFI_ERROR (Status)) {
++      Print (L"DARWINBOOT: LZMA kernel expand failed: %r\n", Status);
++      Image = NULL;
++      goto Fail;
++    }
++    ImageIsPages = TRUE;
++    AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: expanded kernel image=0x%lx\r\n", (UINT64)ImageSize);
++    DbgSerial (Dbg);
++    Print (L"DARWINBOOT: LZMA kernel %lu -> %lu bytes\n",
++           (UINT64)CompressedSize, (UINT64)ImageSize);
++  }
+   Status = ParseKernel (Image, ImageSize, &Kernel);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: parsed kernel base=0x%lx end=0x%lx count=%lu image=0x%lx ispages=%lu\r\n",
++               Kernel.Base, Kernel.End, (UINT64)Kernel.Count, (UINT64)ImageSize, (UINT64)ImageIsPages);
++  DbgSerial (Dbg);
+   Length = StrSize (Request->KernelPath);
+   TreePath = AllocatePool (Length + 11 * sizeof (CHAR16));
+   if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
+@@ -1204,17 +1404,50 @@ Boot (
+     }
+     PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+     HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), SIZE_16KB);
++    AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: span want win=0x%lx cfg=0x%lx used=0x%lx head=0x%lx floor=0x%lx base=0x%lx ramdisk=0x%lx addon=0x%lx\r\n",
++                 (UINT64)WindowSize, (UINT64)ConfigWindowSize, (UINT64)Layout.Used, (UINT64)HeadSize,
++                 (UINT64)WindowFloor, Kernel.Base, (UINT64)RamdiskBytes, (UINT64)AddonSize);
++    DbgSerial (Dbg);
+     Status = AllocateSpan (&Kernel, WindowSize, WindowFloor, HeadSize, &Address);
+     if (EFI_ERROR (Status) && (WindowSize != ConfigWindowSize)) {
+       Print (L"DARWINBOOT: window auto 0x%lx failed (%r), falling back to config 0x%lx\n",
+              (UINT64)WindowSize, Status, (UINT64)ConfigWindowSize);
+       WindowSize = ConfigWindowSize;
+       HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), SIZE_16KB);
++      AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: span fallback win=0x%lx used=0x%lx head=0x%lx floor=0x%lx base=0x%lx\r\n",
++                   (UINT64)WindowSize, (UINT64)Layout.Used, (UINT64)HeadSize, (UINT64)WindowFloor, Kernel.Base);
++      DbgSerial (Dbg);
+       Status = AllocateSpan (&Kernel, WindowSize, WindowFloor, HeadSize, &Address);
+     }
+     Allocated = HeadSize;
+   }
+-  if (EFI_ERROR (Status)) { goto Fail; }
++  AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: span result status=0x%lx addr=0x%lx win=0x%lx head=0x%lx\r\n",
++               (UINT64)Status, (UINT64)Address, (UINT64)WindowSize, (UINT64)HeadSize);
++  DbgSerial (Dbg);
++  if (EFI_ERROR (Status)) {
++    EFI_MEMORY_DESCRIPTOR  *FMap;
++    UINTN                  FCap;
++    UINTN                  FSize;
++    UINTN                  FKey;
++    UINTN                  FStride;
++    UINTN                  FOff;
++    UINTN                  Shown;
++    FMap = NULL; FCap = 0; FSize = 0; FKey = 0; FStride = 0; Shown = 0;
++    if (!EFI_ERROR (GetMap (&FMap, &FCap, &FSize, &FKey, &FStride))) {
++      for (FOff = 0; (FOff + FStride <= FSize) && (Shown < 24); FOff += FStride) {
++        EFI_MEMORY_DESCRIPTOR  *FD;
++        FD = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)FMap + FOff);
++        if ((FD->Type == EfiConventionalMemory) && (FD->NumberOfPages >= 0x400)) {
++          AsciiSPrint (Dbg, sizeof (Dbg), "DARWINBOOT: free 0x%lx + 0x%lx\r\n",
++                       (UINT64)FD->PhysicalStart, (UINT64)EFI_PAGES_TO_SIZE (FD->NumberOfPages));
++          DbgSerial (Dbg);
++          Shown++;
++        }
++      }
++    }
++    if (FMap != NULL) { FreePool (FMap); }
++    goto Fail;
++  }
+   PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
+   ArgsAddress = Layout.Args;
+   TreeAddress = Layout.Tree;
+@@ -1270,7 +1503,13 @@ Boot (
+     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
+     FreePool (Policies); Policies = NULL;
+   }
+-  FreePool (Image); Image = NULL;
++  if (ImageIsPages) {
++    gBS->FreePages ((EFI_PHYSICAL_ADDRESS)(UINTN)Image, EFI_SIZE_TO_PAGES (ImageSize));
++    ImageIsPages = FALSE;
++  } else {
++    FreePool (Image);
++  }
++  Image = NULL;
+   FreePool (Tree); Tree = NULL;
+   FreePool (TreePath); TreePath = NULL;
+   Root->Close (Root); Root = NULL;
+@@ -1476,7 +1715,15 @@ Boot (
+   return EFI_ABORTED;
+ Fail:
+   if (Root != NULL) { Root->Close (Root); }
+-  if (Image != NULL) { FreePool (Image); }
++  if (Image != NULL) {
++    if (ImageIsPages) {
++      gBS->FreePages ((EFI_PHYSICAL_ADDRESS)(UINTN)Image, EFI_SIZE_TO_PAGES (ImageSize));
++      ImageIsPages = FALSE;
++    } else {
++      FreePool (Image);
++    }
++    Image = NULL;
++  }
+   if (Tree != NULL) { FreePool (Tree); }
+   if (TrustCaches != NULL) { FreePool (TrustCaches); }
+   if (Addon != NULL) { FreePool (Addon); }
